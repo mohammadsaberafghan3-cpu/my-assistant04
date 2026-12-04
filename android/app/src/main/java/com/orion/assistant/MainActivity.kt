@@ -2,6 +2,7 @@ package com.orion.assistant
 
 import android.Manifest
 import android.content.Intent
+import android.speech.RecognizerIntent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
@@ -34,6 +35,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
 
 private val Bg = Color(0xFF050B13)
 private val Panel = Color(0xFF0B1B2A)
@@ -46,6 +50,28 @@ private val Glow = Brush.linearGradient(listOf(Color(0xFF0C3545), Color(0xFF0920
 
 data class OrionAppEntry(val label: String, val packageName: String)
 data class OrionContact(val name: String, val phone: String)
+data class LocalTask(val id: Long, val title: String, val done: Boolean)
+
+private fun load04Tasks(context: Context): List<LocalTask> {
+    val raw = context.getSharedPreferences("04_local_data", Context.MODE_PRIVATE)
+        .getString("tasks", "[]") ?: "[]"
+    return runCatching {
+        val array = JSONArray(raw)
+        (0 until array.length()).mapNotNull { index ->
+            val item = array.optJSONObject(index) ?: return@mapNotNull null
+            LocalTask(item.optLong("id"), item.optString("title"), item.optBoolean("done"))
+        }.filter { it.title.isNotBlank() }
+    }.getOrDefault(emptyList())
+}
+
+private fun save04Tasks(context: Context, tasks: List<LocalTask>) {
+    val array = JSONArray()
+    tasks.forEach { task ->
+        array.put(JSONObject().put("id", task.id).put("title", task.title).put("done", task.done))
+    }
+    context.getSharedPreferences("04_local_data", Context.MODE_PRIVATE)
+        .edit().putString("tasks", array.toString()).apply()
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -78,7 +104,7 @@ private val menuItems = listOf(
     "مخاطبین" to Icons.Default.People, "پیام‌ها" to Icons.Default.Chat,
     "وظایف" to Icons.Default.TaskAlt, "حافظه و یادگیری" to Icons.Default.Storage,
     "امنیت و مجوزها" to Icons.Default.Shield, "تنظیمات" to Icons.Default.Settings,
-    "پروفایل کاربر" to Icons.Default.AccountCircle, "درباره ORION" to Icons.Default.Info
+    "پروفایل کاربر" to Icons.Default.AccountCircle, "درباره 04" to Icons.Default.Info
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -95,6 +121,11 @@ private fun OrionCommandCenter() {
     var messageBody by remember { mutableStateOf("") }
     var phoneNumber by remember { mutableStateOf("") }
     var search by remember { mutableStateOf("") }
+    val localTasks = remember { mutableStateListOf<LocalTask>().apply { addAll(load04Tasks(context)) } }
+    var taskDraft by remember { mutableStateOf("") }
+    var commandText by remember { mutableStateOf("") }
+    var commandStatus by remember { mutableStateOf("فرمان خود را بنویسید یا با صدا بگویید.") }
+    var pendingVoiceCommand by remember { mutableStateOf("") }
 
     fun loadApps() {
         val intent = Intent(Intent.ACTION_MAIN, null).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -117,8 +148,78 @@ private fun OrionCommandCenter() {
         contacts = result.distinctBy { it.name + it.phone }
         contactStatus = if (contacts.isEmpty()) "مخاطبی با شماره تلفن پیدا نشد." else "${contacts.size} شماره از دفترچه مخاطبین خوانده شد."
     }
-    val contactsPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) loadContacts() else contactStatus = "مجوز مخاطبین داده نشد."
+    fun execute04Command(raw: String) {
+        val normalized = raw.trim().lowercase()
+            .replace('ي', 'ی').replace('ك', 'ک')
+            .replace("لطفا", "").replace("لطفاً", "")
+        if (normalized.isBlank()) { commandStatus = "فرمان خالی است."; return }
+        val openWords = listOf("باز کن", "بازکن", "اجرا کن", "اجراکن", "برو به", "برو")
+        var target = normalized
+        openWords.forEach { target = target.replace(it, "") }
+        target = target.replace("برنامه", "").replace("اپلیکیشن", "").replace("اپ", "").trim()
+            .removeSuffix(" را").removeSuffix(" رو").trim()
+        val aliases = mapOf(
+            "واتساپ" to "whatsapp", "واتس اپ" to "whatsapp",
+            "اینستاگرام" to "instagram", "تلگرام" to "telegram",
+            "کروم" to "chrome", "گوگل کروم" to "chrome",
+            "یوتیوب" to "youtube", "فیس بوک" to "facebook",
+            "فیسبوک" to "facebook", "جیمیل" to "gmail",
+            "گالری" to "gallery", "فایل من" to "my files"
+        )
+        aliases.forEach { (fa, en) -> target = target.replace(fa, en) }
+        when {
+            normalized.contains("تنظیمات") -> {
+                runCatching { context.startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) }
+                    .onSuccess { commandStatus = "در حال بازکردن تنظیمات گوشی." }
+                    .onFailure { commandStatus = "بازکردن تنظیمات انجام نشد." }
+                return
+            }
+            normalized.contains("دوربین") -> {
+                val intent = context.packageManager.getLaunchIntentForPackage("com.sec.android.app.camera")
+                    ?: Intent("android.media.action.IMAGE_CAPTURE")
+                runCatching { context.startActivity(intent) }
+                    .onSuccess { commandStatus = "درخواست بازکردن دوربین ارسال شد." }
+                    .onFailure { commandStatus = "دوربین در دسترس نیست یا اجازهٔ اجرا داده نشد." }
+                return
+            }
+            normalized.contains("شماره گیر") || normalized.contains("شماره‌گیر") -> {
+                runCatching { context.startActivity(Intent(Intent.ACTION_DIAL)) }
+                    .onSuccess { commandStatus = "شماره‌گیر باز شد." }
+                    .onFailure { commandStatus = "بازکردن شماره‌گیر ممکن نشد." }
+                return
+            }
+        }
+        val match = apps.firstOrNull { app ->
+            val label = app.label.lowercase().replace('ي', 'ی').replace('ك', 'ک')
+            target.isNotBlank() && (label == target || label.contains(target) || target.contains(label))
+        }
+        if (match == null) {
+            commandStatus = "برنامه‌ای با نام «" + target + "» پیدا نکردم. نام برنامه را دقیق‌تر بگویید."
+            return
+        }
+        val launch = context.packageManager.getLaunchIntentForPackage(match.packageName)
+        if (launch == null) {
+            commandStatus = "برای " + match.label + " مسیر اجرای مستقیم پیدا نشد."
+            return
+        }
+        runCatching { context.startActivity(launch) }
+            .onSuccess { commandStatus = "فرمان اجرا شد: " + match.label + " در حال بازشدن است." }
+            .onFailure { commandStatus = "بازکردن " + match.label + " ناموفق بود: " + (it.message ?: "خطای اندروید") }
+    }
+    val voiceCommandLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val spoken = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+        if (!spoken.isNullOrBlank()) {
+            commandText = spoken
+            pendingVoiceCommand = spoken
+        } else {
+            commandStatus = "صدایی تشخیص داده نشد. دوباره تلاش کنید یا فرمان را تایپ کنید."
+        }
+    }
+    LaunchedEffect(pendingVoiceCommand) {
+        if (pendingVoiceCommand.isNotBlank()) {
+            execute04Command(pendingVoiceCommand)
+            pendingVoiceCommand = ""
+        }
     }
     LaunchedEffect(Unit) { loadApps() }
 
@@ -129,7 +230,7 @@ private fun OrionCommandCenter() {
                 Column(Modifier.fillMaxWidth().background(Glow).padding(20.dp)) {
                     OrionMark(Modifier.size(76.dp))
                     Spacer(Modifier.height(8.dp))
-                    Text("ORION", color = Green, fontSize = 25.sp, fontWeight = FontWeight.Black, letterSpacing = 3.sp)
+                    Text("04", color = Green, fontSize = 25.sp, fontWeight = FontWeight.Black, letterSpacing = 3.sp)
                     Text("نسخه 0.3 • مرکز فرماندهی", color = Muted, fontSize = 11.sp)
                     Spacer(Modifier.height(10.dp))
                     Surface(color = Color(0xFF10372F), shape = CircleShape) { Text("●  آماده به کار", color = Green, fontSize = 11.sp, modifier = Modifier.padding(horizontal=12.dp, vertical=6.dp)) }
@@ -144,13 +245,13 @@ private fun OrionCommandCenter() {
                     )
                 }
                 Spacer(Modifier.weight(1f))
-                Text("ORION • Android Intelligent Agent", color=Muted, fontSize=10.sp, modifier=Modifier.padding(18.dp))
+                Text("04 • Android Intelligent Agent", color=Muted, fontSize=10.sp, modifier=Modifier.padding(18.dp))
             }
         }
     ) {
         Scaffold(containerColor = Bg, topBar = {
             TopAppBar(
-                title = { Column { Text("ORION", color=Green, fontWeight=FontWeight.Black, letterSpacing=2.sp); Text(page, color=Muted, fontSize=11.sp) } },
+                title = { Column { Text("04", color=Green, fontWeight=FontWeight.Black, letterSpacing=2.sp); Text(page, color=Muted, fontSize=11.sp) } },
                 navigationIcon = { IconButton(onClick={scope.launch { drawerState.open() }}) { Icon(Icons.Default.Menu, "منو", tint=MainText) } },
                 actions = { Surface(color=Color(0xFF10372F), shape=CircleShape, modifier=Modifier.padding(end=14.dp)) { Text("●", color=Green, modifier=Modifier.padding(9.dp)) } },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor=Bg)
@@ -169,7 +270,7 @@ private fun OrionCommandCenter() {
                     "خانه" -> {
                         Column(Modifier.fillMaxWidth().background(Glow, RoundedCornerShape(24.dp)).padding(18.dp), horizontalAlignment=Alignment.CenterHorizontally) {
                             OrionMark(Modifier.size(164.dp))
-                            Text("سلام، من ORION هستم", color=MainText, fontSize=19.sp, fontWeight=FontWeight.Bold)
+                            Text("سلام، من 04 هستم", color=MainText, fontSize=19.sp, fontWeight=FontWeight.Bold)
                             Text("مرکز هوشمند کنترل و اجرای وظایف گوشی", color=Muted, fontSize=12.sp)
                             Spacer(Modifier.height(14.dp))
                             Surface(color=Color(0xFF092D32), shape=CircleShape, modifier=Modifier.fillMaxWidth()) {
@@ -179,6 +280,43 @@ private fun OrionCommandCenter() {
                             }
                         }
                         Spacer(Modifier.height(14.dp))
+                        Surface(color=Panel, shape=RoundedCornerShape(18.dp), modifier=Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(14.dp)) {
+                                Text("فرمان به 04", color=Green, fontSize=16.sp, fontWeight=FontWeight.Bold)
+                                Spacer(Modifier.height(8.dp))
+                                OutlinedTextField(
+                                    value = commandText,
+                                    onValueChange = { commandText = it },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    singleLine = true,
+                                    label = { Text("مثلاً: واتساپ را باز کن") }
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        onClick = { execute04Command(commandText) },
+                                        enabled = commandText.isNotBlank(),
+                                        modifier = Modifier.weight(1f),
+                                        colors = ButtonDefaults.buttonColors(containerColor = Green)
+                                    ) { Text("اجرای فرمان", color = Bg) }
+                                    OutlinedButton(
+                                        onClick = {
+                                            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                                                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "fa-IR")
+                                                putExtra(RecognizerIntent.EXTRA_PROMPT, "فرمان خود را بگویید")
+                                                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                                            }
+                                            runCatching { voiceCommandLauncher.launch(intent) }
+                                                .onFailure { commandStatus = "تشخیص گفتار روی این گوشی در دسترس نیست؛ از ورودی نوشتاری استفاده کنید." }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) { Icon(Icons.Default.Mic, null); Spacer(Modifier.width(5.dp)); Text("فرمان صوتی") }
+                                }
+                                Text(commandStatus, color=Muted, fontSize=12.sp)
+                                Text("فعلاً اجرای فرمان برای بازکردن برنامه‌ها و چند بخش سیستمی فعال است؛ کنترل داخل برنامه‌ها هنوز اضافه نشده.", color=Muted, fontSize=10.sp, lineHeight=15.sp)
+                            }
+                        }
                         Text("دسترسی سریع", color=MainText, fontWeight=FontWeight.Bold, fontSize=16.sp)
                         Spacer(Modifier.height(8.dp))
                         val shortcuts=listOf("برنامه‌ها" to Icons.Default.GridView,"مخاطبین" to Icons.Default.People,"پیام‌ها" to Icons.Default.Chat,"تنظیمات" to Icons.Default.Settings)
@@ -220,12 +358,80 @@ private fun OrionCommandCenter() {
                         OutlinedTextField(phoneNumber,{phoneNumber=it},label={Text("شماره تلفن")},modifier=Modifier.fillMaxWidth())
                         OutlinedButton(onClick={if(phoneNumber.isNotBlank()) runCatching { context.startActivity(Intent(Intent.ACTION_DIAL,Uri.parse("tel:${Uri.encode(phoneNumber)}"))) }},enabled=phoneNumber.isNotBlank()) { Text("بازکردن شماره‌گیر") }
                     }
-                    "وظایف" -> { PageTitle("وظایف و عملیات","مرکز پیگیری اجرای فرمان‌ها"); StatusTile("کنترل رابط برنامه‌ها","نیازمند پیاده‌سازی سرویس Accessibility",Cyan); StatusTile("برنامه‌ریز هوشمند","هنوز به موتور هوش مصنوعی متصل نشده است",Green); StatusTile("تأیید عملیات حساس","ارسال، حذف و پرداخت باید با اجازه شما باشد",Cyan) }
-                    "حافظه و یادگیری" -> { PageTitle("حافظه و یادگیری","مدیریت داده‌های محلی ORION"); StatusTile("حافظه محلی","ذخیره پایدار و مدیریت حافظه هنوز پیاده‌سازی نشده است",Cyan) }
+                    "وظایف" -> {
+                        Column(Modifier.fillMaxSize()) {
+                            PageTitle("مدیریت وظایف 04", "وظایف روی همین گوشی ذخیره می‌شوند و بدون اینترنت در دسترس‌اند")
+                            OutlinedTextField(
+                                value = taskDraft,
+                                onValueChange = { taskDraft = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                label = { Text("وظیفه جدید") },
+                                placeholder = { Text("مثلاً تماس با مشتری") }
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Button(
+                                onClick = {
+                                    val title = taskDraft.trim()
+                                    if (title.isNotEmpty()) {
+                                        localTasks.add(0, LocalTask(System.currentTimeMillis(), title, false))
+                                        save04Tasks(context, localTasks)
+                                        taskDraft = ""
+                                    }
+                                },
+                                enabled = taskDraft.isNotBlank(),
+                                colors = ButtonDefaults.buttonColors(containerColor = Green)
+                            ) { Text("افزودن وظیفه", color = Bg) }
+                            Spacer(Modifier.height(10.dp))
+                            Text("تعداد: ${localTasks.size}  •  انجام‌شده: ${localTasks.count { it.done }}", color = Muted, fontSize = 12.sp)
+                            Spacer(Modifier.height(8.dp))
+                            if (localTasks.isEmpty()) {
+                                Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                                    Text("هنوز وظیفه‌ای ثبت نشده است.", color = Muted)
+                                }
+                            } else {
+                                LazyColumn(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    items(localTasks, key = { it.id }) { task ->
+                                        Surface(color = Panel, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                                            Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                Checkbox(
+                                                    checked = task.done,
+                                                    onCheckedChange = { checked ->
+                                                        val index = localTasks.indexOfFirst { it.id == task.id }
+                                                        if (index >= 0) {
+                                                            localTasks[index] = localTasks[index].copy(done = checked)
+                                                            save04Tasks(context, localTasks)
+                                                        }
+                                                    },
+                                                    colors = CheckboxDefaults.colors(checkedColor = Green)
+                                                )
+                                                Text(
+                                                    task.title,
+                                                    color = if (task.done) Muted else MainText,
+                                                    modifier = Modifier.weight(1f),
+                                                    fontSize = 14.sp
+                                                )
+                                                IconButton(onClick = {
+                                                    localTasks.remove(task)
+                                                    save04Tasks(context, localTasks)
+                                                }) {
+                                                    Icon(Icons.Default.Delete, contentDescription = "حذف وظیفه", tint = Color(0xFFFF8585))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "حافظه و یادگیری" -> { PageTitle("حافظه و یادگیری","مدیریت داده‌های محلی 04"); StatusTile("حافظه محلی","ذخیره پایدار و مدیریت حافظه هنوز پیاده‌سازی نشده است",Cyan) }
                     "امنیت و مجوزها" -> { PageTitle("امنیت و مجوزها","مجوزها باید آگاهانه و توسط شما فعال شوند"); StatusTile("مخاطبین","مجوز فقط هنگام درخواست شما گرفته می‌شود",Green); StatusTile("دسترسی‌پذیری اندروید","سرویس کنترل صفحه هنوز اضافه نشده است",Cyan); StatusTile("توقف اضطراری","در نسخه عامل اجرایی اضافه خواهد شد",Green) }
-                    "تنظیمات" -> { PageTitle("تنظیمات ORION","تنظیمات ظاهری و رفتاری"); StatusTile("زبان","فارسی • رابط راست‌چین",Green); StatusTile("حالت عملکرد","هدف: آفلاین‌محور با امکانات آنلاین اختیاری",Cyan); StatusTile("سطح استقلال","سطح متعادل؛ تأیید عملیات حساس",Green) }
-                    "پروفایل کاربر" -> { PageTitle("پروفایل و مشخصات کاربر","اطلاعات نمایشی حساب محلی"); StatusTile("نام نمایشی","کاربر ORION",Cyan); StatusTile("سطح دسترسی","قابل تنظیم پس از تکمیل سامانه مجوزها",Green) }
-                    "درباره ORION" -> { PageTitle("درباره ORION","Android Intelligent Agent"); StatusTile("نسخه رابط","0.3.0 • بازطراحی رابط فرماندهی",Green); StatusTile("وضعیت توسعه","رابط کاربری بازطراحی شده؛ عامل اجرایی هنوز کامل نیست",Cyan) }
+                    "تنظیمات" -> { PageTitle("تنظیمات 04","تنظیمات ظاهری و رفتاری"); StatusTile("زبان","فارسی • رابط راست‌چین",Green); StatusTile("حالت عملکرد","هدف: آفلاین‌محور با امکانات آنلاین اختیاری",Cyan); StatusTile("سطح استقلال","سطح متعادل؛ تأیید عملیات حساس",Green) }
+                    "پروفایل کاربر" -> { PageTitle("پروفایل و مشخصات کاربر","اطلاعات نمایشی حساب محلی"); StatusTile("نام نمایشی","کاربر 04",Cyan); StatusTile("سطح دسترسی","قابل تنظیم پس از تکمیل سامانه مجوزها",Green) }
+                    "درباره 04" -> { PageTitle("درباره 04","Android Intelligent Agent"); StatusTile("نسخه رابط","0.3.0 • بازطراحی رابط فرماندهی",Green); StatusTile("وضعیت توسعه","رابط کاربری بازطراحی شده؛ عامل اجرایی هنوز کامل نیست",Cyan) }
                     else -> PageTitle(page,"این بخش در حال آماده‌سازی است")
                 }
             }
